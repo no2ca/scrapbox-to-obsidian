@@ -1,0 +1,43 @@
+cabal-version:      3.0
+name:               scrapbox-to-obsidian
+version:            0.1.0.0
+synopsis:           Convert a Scrapbox export JSON into Obsidian markdown files
+license:            MIT
+author:             no2ca
+build-type:         Simple
+
+common warnings
+    ghc-options: -Wall
+
+library
+    import:           warnings
+    exposed-modules:  Scrapbox.Matcher
+                      Scrapbox.Types
+                      Scrapbox.Parser
+                      Obsidian.Render
+    build-depends:    base >=4.18 && <5
+    hs-source-dirs:   src
+    default-language: GHC2021
+
+executable scrapbox-to-obsidian
+    import:           warnings
+    main-is:          Main.hs
+    build-depends:    base >=4.18 && <5
+                    , scrapbox-to-obsidian
+                    , aeson >=2.0 && <2.3
+                    , bytestring
+                    , text
+                    , directory
+                    , filepath
+                    , time
+    hs-source-dirs:   app
+    default-language: GHC2021
+
+test-suite spec
+    import:           warnings
+    type:             exitcode-stdio-1.0
+    main-is:          Spec.hs
+    build-depends:    base >=4.18 && <5
+                    , scrapbox-to-obsidian
+    hs-source-dirs:   test
+    default-language: GHC2021
