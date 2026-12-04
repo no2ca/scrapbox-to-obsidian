@@ -7,6 +7,7 @@ module Obsidian.Render
   , renderBlock
   , renderNode
   , pageFileName
+  , sanitizeTitle
   ) where
 
 import Data.Char (isAlphaNum, isAscii, isSpace, toLower)
@@ -30,9 +31,27 @@ convertPage opts ls =
     isTitle (Title _) = True
     isTitle _ = False
 
--- | ページタイトルからファイル名を作る。@/@ はディレクトリ区切りになるので @-@ に置換する
+-- | ページタイトルからファイル名を作る
 pageFileName :: String -> String
-pageFileName title = map (\c -> if c == '/' then '-' else c) title ++ ".md"
+pageFileName title = sanitizeTitle title ++ ".md"
+
+-- | ファイル名・リンク先として使えるようにタイトルを変換する。
+--
+-- * @/@ はディレクトリ区切りになるので @-@ にする
+-- * Obsidian がファイル名に使えない文字 (@\\ : * ? " < > |@) と、
+--   リンク内で特別な意味を持つ文字 (@# ^ [ ]@) は全角文字にする
+-- * 先頭の @.@ は隠しファイル扱いされるので @＿@ にする
+sanitizeTitle :: String -> String
+sanitizeTitle title = case map replace title of
+  '.' : rest -> '＿' : rest
+  t -> t
+  where
+    replace c = fromMaybe c (lookup c table)
+    table =
+      [ ('/', '-'), ('\\', '＼'), (':', '：'), ('*', '＊'), ('?', '？')
+      , ('"', '＂'), ('<', '＜'), ('>', '＞'), ('|', '｜')
+      , ('#', '＃'), ('^', '＾'), ('[', '［'), (']', '］')
+      ]
 
 ------------------------------------------------------------------------------
 -- ブロック
@@ -81,9 +100,13 @@ renderNode opts section node = case node of
   Code t -> "`" ++ t ++ "`"
   CommandLine sym t -> "`" ++ [sym] ++ " " ++ t ++ "`"
   Link Root href _ -> "[" ++ href ++ "](https://scrapbox.io" ++ href ++ ")"
-  Link Relative href _ -> "[[" ++ map (\c -> if c == '/' then '-' else c) href ++ "]]"
+  Link Relative href _
+    | sanitizeTitle href == href -> "[[" ++ href ++ "]]"
+    | otherwise -> "[[" ++ sanitizeTitle href ++ "|" ++ href ++ "]]"
   Link Absolute href content
-    | null content -> "[" ++ href ++ "](" ++ href ++ ")"
+    -- URL だけならそのまま置けば Obsidian がリンクにする。
+    -- [url](url) にすると URL 中の [ ] で壊れることがある
+    | null content -> href
     | otherwise -> "[" ++ content ++ "](" ++ href ++ ")"
   GoogleMap place url -> "[" ++ place ++ "](" ++ url ++ ")"
   HashTag tag -> "#" ++ tag

@@ -90,7 +90,14 @@ data NodeParser = NodeParser
   , parseOnQuoted :: Bool
   , nodePatterns :: [Pattern]
   , createNode :: Ctx -> String -> [Node]
+  , yieldTo :: [P]
+  -- ^ これらのパターンのマッチが自分のマッチを包んでいたら譲る。
+  -- @[* 太字 `code`]@ のように装飾の中にコードがある場合に、装飾を優先するため
   }
+
+-- | 譲る相手のいないパーサー
+parser :: Char -> Bool -> Bool -> [Pattern] -> (Ctx -> String -> [Node]) -> NodeParser
+parser t n q ps c = NodeParser t n q ps c []
 
 parseInline :: Ctx -> String -> [Node]
 parseInline _ "" = []
@@ -102,25 +109,32 @@ parseInline ctx s = go nodeParsers
       | ctxQuoted ctx && not (parseOnQuoted np) = go rest
       | trigger np `notElem` s = go rest
       | Just (Found l m r) <- listToMaybe (mapMaybe (`search` s) (nodePatterns np)) =
-          parseInline ctx l ++ createNode np ctx m ++ parseInline ctx r
+          if not (ctxNested ctx) && any (encloses l m) (yieldTo np)
+            then go rest
+            else parseInline ctx l ++ createNode np ctx m ++ parseInline ctx r
       | otherwise = go rest
+    -- 最も左のマッチが [start, end) を包むか
+    encloses l m p = case search (anywhere p) s of
+      Just (Found l' m' _) ->
+        length l' <= length l && length l' + length m' >= length l + length m
+      Nothing -> False
 
 -- | 優先順位順
 nodeParsers :: [NodeParser]
 nodeParsers =
-  [ NodeParser '`' True True [codePattern] (\_ raw -> [Code (inner 1 1 raw)])
-  , NodeParser '[' False True formulaPatterns (const formulaNode)
-  , NodeParser '[' False True [anywhere blankP] (\_ raw -> [Blank (inner 1 1 raw)])
-  , NodeParser '[' False True [anywhere decorationP] decorationNode
-  , NodeParser '[' False True [anywhere strongImageP] (\_ raw -> [imageNode True (inner 2 2 raw)])
-  , NodeParser '[' False True [anywhere strongIconP] (\_ raw -> iconNodes True (inner 2 2 raw))
-  , NodeParser '[' False True [anywhere strongP] (\ctx raw -> [Strong (parseInline ctx {ctxNested = True} (inner 2 2 raw))])
-  , NodeParser '[' True True (map anywhere imagePs) (\_ raw -> [imageNode False (inner 1 1 raw)])
-  , NodeParser ':' True True (map anywhere externalLinkPs) (const externalLinkNode)
-  , NodeParser '[' True True [anywhere iconP] (\_ raw -> iconNodes False (inner 1 1 raw))
-  , NodeParser '[' False True (map anywhere googleMapPs) (const googleMapNode)
-  , NodeParser '[' True True [anywhere internalLinkP] (const internalLinkNode)
-  , NodeParser '#' False True [hashTagPattern] (const hashTagNode)
+  [ NodeParser '`' True True [codePattern] (\_ raw -> [Code (inner 1 1 raw)]) [decorationP, strongP]
+  , parser '[' False True formulaPatterns (const formulaNode)
+  , parser '[' False True [anywhere blankP] (\_ raw -> [Blank (inner 1 1 raw)])
+  , parser '[' False True [anywhere decorationP] decorationNode
+  , parser '[' False True [anywhere strongImageP] (\_ raw -> [imageNode True (inner 2 2 raw)])
+  , parser '[' False True [anywhere strongIconP] (\_ raw -> iconNodes True (inner 2 2 raw))
+  , parser '[' False True [anywhere strongP] (\ctx raw -> [Strong (parseInline ctx {ctxNested = True} (inner 2 2 raw))])
+  , parser '[' True True (map anywhere imagePs) (\_ raw -> [imageNode False (inner 1 1 raw)])
+  , parser ':' True True (map anywhere externalLinkPs) (const externalLinkNode)
+  , parser '[' True True [anywhere iconP] (\_ raw -> iconNodes False (inner 1 1 raw))
+  , parser '[' False True (map anywhere googleMapPs) (const googleMapNode)
+  , parser '[' True True [anywhere internalLinkP] (const internalLinkNode)
+  , parser '#' False True [hashTagPattern] (const hashTagNode)
   ]
 
 -- | 前後 n, m 文字を落とす
@@ -198,7 +212,7 @@ decoChars = "!\"#%&'()*+,-./{|}<>_~"
 -- 線形時間で同じ結果を返すように手書きしている。
 decorationP :: P
 decorationP ('[' : s1)
-  | (decos@(_ : _), ' ' : body) <- span (`elem` decoChars) s1 =
+  | (_ : _, ' ' : body) <- span (`elem` decoChars) s1 =
       maybe [] pure (scanBody body)
   where
     -- 本文中の "]" は "[x]" の閉じ括弧としてのみ現れてよい。
