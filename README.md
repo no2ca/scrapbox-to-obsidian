@@ -14,6 +14,17 @@ cabal run scrapbox-to-obsidian -- SCRAPBOX_EXPORTED_FILE.json PROJECT_NAME
 - ファイルの更新日時はページの `updated` に設定される
 - ページタイトルはファイル名に使えるよう変換される (下記)
 
+### S3 の最新バックアップを変換して Windows の Downloads に置く (WSL)
+
+```bash
+BACKUP_PREFIX=s3://my-bucket/backups scripts/fetch-latest.sh PROJECT
+```
+
+`$BACKUP_PREFIX/<PROJECT>/` 以下 (`<年>/<日付>.json.gz` の形で置かれたもの) から日付が最新のバックアップを取得・変換し、
+`Downloads\<PROJECT>-<日付>\` に出力する。
+同じ日付のフォルダがあれば置き換える。
+出力先は `DEST_DIR` 環境変数で変更できる。
+
 ## ファイル名の変換
 
 Obsidian (と Windows) でファイル名やリンク先に使えない文字を置き換える。
