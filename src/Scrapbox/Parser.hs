@@ -13,13 +13,13 @@ module Scrapbox.Parser
   , indentOf
   ) where
 
-import Data.Bits (shiftR, (.&.), (.|.))
-import Data.Char (isAlphaNum, isAscii, isDigit, isSpace, ord, toUpper)
+import Data.Char (isDigit, isSpace)
 import Data.List (intercalate, isPrefixOf, isSuffixOf, nub, stripPrefix)
 import Data.Maybe (listToMaybe, mapMaybe)
-import Numeric (showHex)
 import Scrapbox.Matcher
 import Scrapbox.Types
+import Scrapbox.Url (encodeURIComponent)
+import Scrapbox.Util (splitOn, trim)
 
 ------------------------------------------------------------------------------
 -- ブロック
@@ -50,11 +50,6 @@ parseBlocks (l : ls)
 
 indentOf :: String -> Int
 indentOf = length . takeWhile isSpace
-
-splitOn :: Char -> String -> [String]
-splitOn sep s = case break (== sep) s of
-  (a, []) -> [a]
-  (a, _ : rest) -> a : splitOn sep rest
 
 ------------------------------------------------------------------------------
 -- 行頭でのみ有効な記法
@@ -143,11 +138,6 @@ inner n m = dropEnd m . drop n
 
 dropEnd :: Int -> [a] -> [a]
 dropEnd n xs = take (length xs - n) xs
-
-trim :: String -> String
-trim = dropWhileEnd' isSpace . dropWhile isSpace
-  where
-    dropWhileEnd' f = reverse . dropWhile f . reverse
 
 ------------------------------------------------------------------------------
 -- 共通部品
@@ -288,11 +278,12 @@ iconP =
 iconNodes :: Bool -> String -> [Node]
 iconNodes strong body =
   let (path, numPart) = splitLast ".icon" body
+      -- 桁あふれしないよう Integer で読んでから上限で抑える
       num = case numPart of
-        '*' : ds | not (null ds) -> read ds
-        _ -> 1 :: Int
+        '*' : ds@(_ : _) | all isDigit ds -> min 100 (read ds :: Integer)
+        _ -> 1
       pathType = if "/" `isPrefixOf` path then Root else Relative
-   in replicate (min num 100) (Icon path pathType strong)
+   in replicate (fromInteger num) (Icon path pathType strong)
 
 -- | 最後に出現する区切り文字列で分割する
 splitLast :: String -> String -> (String, String)
@@ -383,25 +374,3 @@ hashTagNode :: String -> [Node]
 hashTagNode ('#' : tag) = [HashTag tag]
 hashTagNode (c : '#' : tag) = [Plain [c], HashTag tag]
 hashTagNode raw = [Plain raw]
-
-------------------------------------------------------------------------------
--- URL エンコード
-
--- | JavaScript の encodeURIComponent
-encodeURIComponent :: String -> String
-encodeURIComponent = concatMap enc
-  where
-    enc c
-      | isAscii c && (isAlphaNum c || c `elem` "-_.!~*'()") = [c]
-      | otherwise = concatMap pct (utf8 (ord c))
-    pct b = '%' : map toUpper (pad (showHex b ""))
-    pad h = if length h < 2 then '0' : h else h
-
-utf8 :: Int -> [Int]
-utf8 n
-  | n < 0x80 = [n]
-  | n < 0x800 = [0xC0 .|. shiftR n 6, cont n]
-  | n < 0x10000 = [0xE0 .|. shiftR n 12, cont (shiftR n 6), cont n]
-  | otherwise = [0xF0 .|. shiftR n 18, cont (shiftR n 12), cont (shiftR n 6), cont n]
-  where
-    cont x = 0x80 .|. (x .&. 0x3F)

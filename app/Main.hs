@@ -1,114 +1,87 @@
-{-# LANGUAGE LambdaCase #-}
-{-# LANGUAGE OverloadedStrings #-}
-
 module Main (main) where
 
-import Control.Monad (forM_, when)
-import Data.Aeson (FromJSON (..), Value (..), eitherDecodeFileStrict', withObject, (.:), (.:?))
-import Data.Aeson.Types (Parser)
+import Cli (Args (..), Command (..), parseArgs, usage)
+import Control.Applicative ((<|>))
+import Control.Exception (IOException, displayException, try)
+import Control.Monad (forM, forM_, unless)
 import Data.ByteString qualified as BS
-import Data.Text (Text)
+import Data.Maybe (catMaybes, fromMaybe)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
-import Obsidian.Render (Options (..), convertPage, defaultOptions, pageFileName)
+import Obsidian.FileName (findCollisions, pageFileName)
+import Obsidian.Render (Options (..), convertPage, defaultOptions)
+import Scrapbox.Export (Export (..), Page (..), pageBody, readExport)
 import System.Directory (createDirectoryIfMissing, doesFileExist, setModificationTime)
 import System.Environment (getArgs, getProgName)
 import System.Exit (exitFailure, exitSuccess)
 import System.FilePath ((</>))
-import System.IO (hPutStrLn, stderr)
-
-------------------------------------------------------------------------------
--- エクスポート JSON
-
-newtype Export = Export [Page]
-
-data Page = Page
-  { pageTitle :: Text
-  , pageLines :: [Text]
-  , pageUpdated :: Maybe Integer
-  }
-
-instance FromJSON Export where
-  parseJSON = withObject "Export" $ \o -> Export <$> o .: "pages"
-
-instance FromJSON Page where
-  parseJSON = withObject "Page" $ \o ->
-    Page
-      <$> o .: "title"
-      <*> (o .: "lines" >>= traverse lineText)
-      <*> o .:? "updated"
-
--- | 行は文字列 (通常のエクスポート) か、
--- {"text": ...} オブジェクト (メタデータ付きエクスポート) のどちらか
-lineText :: Value -> Parser Text
-lineText (String t) = pure t
-lineText v = withObject "Line" (.: "text") v
-
-------------------------------------------------------------------------------
--- CLI
-
-data Args = Args
-  { argInput :: FilePath
-  , argProject :: String
-  , argOutDir :: FilePath
-  }
-
-usage :: IO String
-usage = do
-  prog <- getProgName
-  pure $
-    unlines
-      [ "Usage: " ++ prog ++ " [-o OUTDIR] SCRAPBOX_EXPORTED_FILE.json [PROJECT_NAME]"
-      , ""
-      , "  Convert a Scrapbox export JSON into a folder of markdown files for Obsidian."
-      , ""
-      , "  PROJECT_NAME  project used as the source of icons (default: PROJECT_NAME)"
-      , "  -o OUTDIR     output directory (default: ./obsidianPages)"
-      ]
-
-parseArgs :: [String] -> Either String Args
-parseArgs = go Nothing []
-  where
-    go _ _ ("-o" : []) = Left "-o requires a directory"
-    go _ pos ("-o" : dir : rest) = go (Just dir) pos rest
-    go out pos (a : rest) = go out (pos ++ [a]) rest
-    go out pos [] = case pos of
-      [input] -> Right (Args input (projectName defaultOptions) (outDir out))
-      [input, project] -> Right (Args input project (outDir out))
-      _ -> Left "wrong number of arguments"
-    outDir = maybe "obsidianPages" id
+import System.IO (hPutStr, hPutStrLn, hSetEncoding, stderr, stdout, utf8)
 
 main :: IO ()
 main = do
-  rawArgs <- getArgs
-  when (any (`elem` ["-h", "--help"]) rawArgs) $ usage >>= putStr >> exitSuccess
-  args <- case parseArgs rawArgs of
-    Right a -> pure a
-    Left err -> do
-      hPutStrLn stderr ("error: " ++ err)
-      usage >>= hPutStr' >> exitFailure
+  -- ロケールに関係なくタイトル (日本語など) を表示できるようにする
+  mapM_ (`hSetEncoding` utf8) [stdout, stderr]
+  prog <- getProgName
+  args <-
+    fmap parseArgs getArgs >>= \case
+      Right (Run a) -> pure a
+      Right Help -> putStr (usage prog) >> exitSuccess
+      Left err -> do
+        hPutStrLn stderr ("error: " ++ err)
+        hPutStr stderr (usage prog)
+        exitFailure
 
   exists <- doesFileExist (argInput args)
-  when (not exists) $ hPutStrLn stderr "the file was not found" >> exitFailure
+  unless exists $ die ("file not found: " ++ argInput args)
 
-  Export pages <-
-    eitherDecodeFileStrict' (argInput args) >>= \case
+  export <-
+    readExport (argInput args) >>= \case
       Right e -> pure e
-      Left err -> hPutStrLn stderr ("failed to parse JSON: " ++ err) >> exitFailure
+      Left err -> die ("failed to parse " ++ argInput args ++ ": " ++ err)
 
-  let opts = Options {projectName = argProject args}
+  let pages = exportPages export
+      opts =
+        defaultOptions
+          { projectName =
+              fromMaybe (projectName defaultOptions) $
+                argProject args <|> fmap T.unpack (exportName export)
+          }
+
+  forM_ (findCollisions (map (T.unpack . pageTitle) pages)) $ \(file, titles) ->
+    warn $
+      "these pages map to the same file name " ++ quote file
+        ++ " and may overwrite each other: " ++ unwords (map quote titles)
+
   createDirectoryIfMissing True (argOutDir args)
-  forM_ pages $ \page -> do
-    let path = argOutDir args </> pageFileName (T.unpack (pageTitle page))
-        md = convertPage opts (map T.unpack (pageTitle page : pageLinesWithoutTitle page))
-    BS.writeFile path (TE.encodeUtf8 (T.pack md))
-    forM_ (pageUpdated page) $ \t ->
-      setModificationTime path (posixSecondsToUTCTime (fromInteger t))
-  putStrLn ("converted " ++ show (length pages) ++ " pages into " ++ argOutDir args)
-  where
-    hPutStr' = mapM_ (hPutStrLn stderr) . lines
+  failures <- fmap catMaybes . forM pages $ \page ->
+    try (writePage opts (argOutDir args) page) >>= \case
+      Right () -> pure Nothing
+      Left e -> pure (Just (pageTitle page, e :: IOException))
 
--- | lines の先頭はタイトル行。空ページ対策でタイトルとは別に持つ
-pageLinesWithoutTitle :: Page -> [Text]
-pageLinesWithoutTitle page = drop 1 (pageLines page)
+  forM_ failures $ \(title, e) ->
+    warn ("failed to write " ++ quote (T.unpack title) ++ ": " ++ displayException e)
+  putStrLn $
+    "converted " ++ show (length pages - length failures) ++ "/" ++ show (length pages)
+      ++ " pages into " ++ argOutDir args
+  unless (null failures) exitFailure
+
+-- | 1 ページを変換して書き出し、更新日時をページに合わせる
+writePage :: Options -> FilePath -> Page -> IO ()
+writePage opts outDir page = do
+  let title = T.unpack (pageTitle page)
+      path = outDir </> pageFileName title
+      md = convertPage opts (title : map T.unpack (pageBody page))
+  BS.writeFile path (TE.encodeUtf8 (T.pack md))
+  forM_ (pageUpdated page) $ \t ->
+    setModificationTime path (posixSecondsToUTCTime (fromInteger t))
+
+-- | エスケープせずに引用符で囲む (show だと日本語がエスケープされる)
+quote :: String -> String
+quote s = "\"" ++ s ++ "\""
+
+warn :: String -> IO ()
+warn msg = hPutStrLn stderr ("warning: " ++ msg)
+
+die :: String -> IO a
+die msg = hPutStrLn stderr ("error: " ++ msg) >> exitFailure

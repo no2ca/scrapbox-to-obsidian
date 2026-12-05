@@ -6,15 +6,17 @@ module Obsidian.Render
   , convertPage
   , renderBlock
   , renderNode
-  , pageFileName
-  , sanitizeTitle
+  , codeLanguage
   ) where
 
 import Data.Char (isAlphaNum, isAscii, isSpace, toLower)
-import Data.List (dropWhileEnd, intercalate)
+import Data.List (group, intercalate)
 import Data.Maybe (fromMaybe)
+import Obsidian.FileName (sanitizeTitle)
 import Scrapbox.Parser (parsePage)
 import Scrapbox.Types
+import Scrapbox.Url (iconUrl, rootIconUrl, rootPathUrl)
+import Scrapbox.Util (trim)
 
 newtype Options = Options
   { projectName :: String -- ^ アイコン画像の取得元プロジェクト
@@ -26,41 +28,22 @@ defaultOptions = Options {projectName = "PROJECT_NAME"}
 -- | ページの全行 (先頭はタイトル) を Markdown にする
 convertPage :: Options -> [String] -> String
 convertPage opts ls =
-  intercalate "\n" [renderBlock opts 0 b | b <- parsePage ls, not (isTitle b)]
+  intercalate "\n" [renderBlock opts b | b <- parsePage ls, not (isTitle b)]
   where
     isTitle (Title _) = True
     isTitle _ = False
 
--- | ページタイトルからファイル名を作る
-pageFileName :: String -> String
-pageFileName title = sanitizeTitle title ++ ".md"
-
--- | ファイル名・リンク先として使えるようにタイトルを変換する。
---
--- * @/@ はディレクトリ区切りになるので @-@ にする
--- * Obsidian がファイル名に使えない文字 (@\\ : * ? " < > |@) と、
---   リンク内で特別な意味を持つ文字 (@# ^ [ ]@) は全角文字にする
--- * 先頭の @.@ は隠しファイル扱いされるので @＿@ にする
-sanitizeTitle :: String -> String
-sanitizeTitle title = case map replace title of
-  '.' : rest -> '＿' : rest
-  t -> t
-  where
-    replace c = fromMaybe c (lookup c table)
-    table =
-      [ ('/', '-'), ('\\', '＼'), (':', '：'), ('*', '＊'), ('?', '？')
-      , ('"', '＂'), ('<', '＜'), ('>', '＞'), ('|', '｜')
-      , ('#', '＃'), ('^', '＾'), ('[', '［'), (']', '］')
-      ]
-
 ------------------------------------------------------------------------------
 -- ブロック
 
-renderBlock :: Options -> Int -> Block -> String
-renderBlock _ _ (Title _) = ""
-renderBlock _ _ (CodeBlock _ name content) =
-  intercalate "\n" [name, "\n```" ++ fileType name, content, "```\n"]
-renderBlock opts _ (Table _ name rows) =
+renderBlock :: Options -> Block -> String
+renderBlock _ (Title _) = ""
+renderBlock _ (CodeBlock _ name content) =
+  intercalate "\n" ([name, "", fence ++ codeLanguage name] ++ [content | not (null content)] ++ [fence, ""])
+  where
+    -- 中身に ``` があっても閉じないよう、中身より長いフェンスを使う
+    fence = replicate (max 3 (longestRun '`' content + 1)) '`'
+renderBlock opts (Table _ name rows) =
   intercalate "\n" (name : "" : concat (zipWith row [0 :: Int ..] rows)) ++ "\n"
   where
     maxCol = maximum (1 : map length rows)
@@ -70,16 +53,20 @@ renderBlock opts _ (Table _ name rows) =
     pad cells = cells ++ replicate (maxCol - length cells) []
     cell = escapePipe . concatMap (renderNode opts False)
     escapePipe = concatMap (\c -> if c == '|' then "\\|" else [c])
-renderBlock opts top (Line indent nodes)
+renderBlock opts (Line indent nodes)
   | null content = ""
-  | indent == top = content
-  | otherwise = replicate (4 * (indent - top - 1)) ' ' ++ bullet ++ content
+  | indent == 0 = content
+  | otherwise = replicate (4 * (indent - 1)) ' ' ++ bullet ++ content
   where
-    content = trim (concatMap (renderNode opts (indent == top)) nodes)
+    content = trim (concatMap (renderNode opts (indent == 0)) nodes)
     bullet = if isNumbered content then "" else "- "
     isNumbered s = case span (`elem` ['0' .. '9']) s of
       (_ : _, '.' : ' ' : _) -> True
       _ -> False
+
+-- | 文字 c が連続する最大の長さ
+longestRun :: Char -> String -> Int
+longestRun c s = maximum (0 : [length g | g@(x : _) <- group s, x == c])
 
 ------------------------------------------------------------------------------
 -- ノード
@@ -92,14 +79,14 @@ renderNode opts section node = case node of
   Image {imageSrc = src} -> "![image](" ++ src ++ ")"
   Icon path pathType _
     | path `elem` ["/icons/hr", "/scrapboxlab/hr", "hr", "-"] -> "---"
-    | pathType == Root -> iconTag ("https://scrapbox.io/api/pages" ++ path ++ "/icon") path
-    | otherwise -> iconTag ("https://scrapbox.io/api/pages/" ++ projectName opts ++ "/" ++ path ++ "/icon") path
+    | pathType == Root -> iconTag (rootIconUrl path) path
+    | otherwise -> iconTag (iconUrl (projectName opts) path) path
   Strong ns -> "**" ++ children ns ++ "**"
   Formula f -> "$" ++ f ++ "$"
   Decoration decos ns -> renderDecoration decos (children ns)
   Code t -> "`" ++ t ++ "`"
   CommandLine sym t -> "`" ++ [sym] ++ " " ++ t ++ "`"
-  Link Root href _ -> "[" ++ href ++ "](https://scrapbox.io" ++ href ++ ")"
+  Link Root href _ -> "[" ++ href ++ "](" ++ rootPathUrl href ++ ")"
   Link Relative href _
     | sanitizeTitle href == href -> "[[" ++ href ++ "]]"
     | otherwise -> "[[" ++ sanitizeTitle href ++ "|" ++ href ++ "]]"
@@ -116,7 +103,7 @@ renderNode opts section node = case node of
   where
     children = concatMap (renderNode opts False)
     iconTag src path =
-      "<img src='" ++ src ++ "' alt='" ++ path ++ ".icon' height=\"19.5\"/>"
+      "<img src='" ++ escapeAttr src ++ "' alt='" ++ escapeAttr path ++ ".icon' height=\"19.5\"/>"
     renderDecoration decos text =
       let has c = DecoChar c `elem` decos
           boldLevel = maximum (0 : [n | Bold n <- decos])
@@ -131,15 +118,22 @@ renderNode opts section node = case node of
               | n == 2 -> "## " ++ mark ++ "\n"
               | otherwise -> "# " ++ mark ++ "\n"
 
-trim :: String -> String
-trim = dropWhileEnd isSpace . dropWhile isSpace
+-- | HTML の属性値 (' で囲む) に入れられるようにする
+escapeAttr :: String -> String
+escapeAttr = concatMap esc
+  where
+    esc '&' = "&amp;"
+    esc '\'' = "&#39;"
+    esc '<' = "&lt;"
+    esc '>' = "&gt;"
+    esc c = [c]
 
 ------------------------------------------------------------------------------
 -- コードブロックの言語
 
 -- | ファイル名の拡張子からコードブロックの言語名を決める
-fileType :: String -> String
-fileType name
+codeLanguage :: String -> String
+codeLanguage name
   | null ext || not (all isWord ext) = ""
   | otherwise = fromMaybe (map toLower ext) (lookup (map toLower ext) table)
   where

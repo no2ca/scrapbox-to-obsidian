@@ -6,13 +6,21 @@ Scrapbox のエクスポート JSON を Obsidian 用の Markdown ファイル群
 ## 使い方
 
 ```bash
-cabal run scrapbox-to-obsidian -- SCRAPBOX_EXPORTED_FILE.json PROJECT_NAME
+cabal run scrapbox-to-obsidian -- [-o OUTDIR] SCRAPBOX_EXPORTED_FILE.json [PROJECT_NAME]
 ```
 
-- `./obsidianPages/` にページごとの `.md` が出力される (`-o DIR` で変更可)
-- `PROJECT_NAME` はアイコン画像の取得元として使われる
+- `./obsidianPages/` にページごとの `.md` が出力される (`-o DIR` / `--output DIR` で変更可)
+- `PROJECT_NAME` はアイコン画像の取得元として使われる。省略するとエクスポートに記録されたプロジェクト名を使う
 - ファイルの更新日時はページの `updated` に設定される
 - ページタイトルはファイル名に使えるよう変換される (下記)
+- 変換後に同じファイル名になるページがあると警告を出す (大文字小文字の違いも同じとみなす)
+- 書き込めないページ (ファイル名が長すぎるなど) があっても残りは変換し、最後に終了コード 1 で終わる
+
+テスト:
+
+```bash
+cabal test
+```
 
 ### S3 の最新バックアップを変換して Windows の Downloads に置く (WSL)
 
@@ -35,6 +43,7 @@ Obsidian (と Windows) でファイル名やリンク先に使えない文字を
 | `\` `:` `*` `?` `"` `<` `>` `\|` | 全角 (`＼` `：` `＊` `？` `＂` `＜` `＞` `｜`) |
 | `#` `^` `[` `]` | 全角 (`＃` `＾` `［` `］`) |
 | 先頭の `.` | `＿` (隠しファイルになるのを防ぐ) |
+| 空のタイトル | `＿` |
 
 リンクはファイル名に合わせ、元のタイトルを表示名として残す。
 例: `[x: y]` → `[[x： y|x: y]]`
@@ -43,10 +52,14 @@ Obsidian (と Windows) でファイル名やリンク先に使えない文字を
 
 | モジュール | 役割 |
 | -- | -- |
+| `Scrapbox.Export` | エクスポート JSON の読み込み |
 | `Scrapbox.Matcher` | 正規表現代わりの小さなバックトラッキング・マッチャー |
 | `Scrapbox.Parser` | Scrapbox 記法のパーサー (`@progfay/scrapbox-parser` 相当) |
+| `Scrapbox.Url` | Scrapbox のページ・アイコンの URL 組み立て |
+| `Obsidian.FileName` | タイトル → ファイル名の変換と衝突の検出 |
 | `Obsidian.Render` | 構文木 → Markdown (`convert.js` 相当) |
-| `app/Main.hs` | CLI・JSON 読み込み・ファイル出力 |
+| `app/Cli.hs` | コマンドライン引数の解析 |
+| `app/Main.hs` | ファイル出力 |
 
 ## 元実装との違い
 
@@ -61,3 +74,5 @@ Obsidian (と Windows) でファイル名やリンク先に使えない文字を
 - コードブロックの言語: 対応表に Python・Haskell・Rust・Bash を追加し、表にない拡張子はそのまま使う (`code:x.go` → `go`)
 - 先頭のタイトル由来の空行を出力しない
 - 引用 `> text` の空白が二重にならない
+- 他プロジェクトへのリンク `[/project/title]` やアイコンの URL をエンコードする (空白を含むタイトルでリンクが壊れないように)
+- コードブロックの中身に ```` ``` ```` があれば、より長いフェンスで囲む
